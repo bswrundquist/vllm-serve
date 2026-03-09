@@ -1,0 +1,31 @@
+# ============================================================
+# Dockerfile.cpu — CPU-only flavor (for dev/testing)
+# ============================================================
+# Build: uv run vllm-serve image build --flavor cpu
+# ============================================================
+
+FROM python:3.11-slim AS base
+
+ENV PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy
+
+COPY --from=ghcr.io/astral-sh/uv:0.5 /uv /usr/local/bin/uv
+
+WORKDIR /app
+
+RUN uv venv --python python3.11
+ENV PATH="/app/.venv/bin:$PATH" \
+    VIRTUAL_ENV="/app/.venv"
+
+# vLLM in CPU mode
+ENV VLLM_TARGET_DEVICE=cpu
+RUN uv pip install "vllm>=0.6"
+
+COPY pyproject.toml ./
+COPY src/ src/
+RUN uv pip install ".[server]"
+
+ENV PORT=8080
+EXPOSE 8080
+
+ENTRYPOINT ["vllm-serve", "serve"]
