@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.envrc
+.direnv/
+envs/*.env
+Pulumi.*.yaml
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
