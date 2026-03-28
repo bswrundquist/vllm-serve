@@ -1,35 +1,35 @@
-"""Typer CLI — primary interface for vllm-serve.
+"""Typer CLI for vllm-serve runtime and local bootstrap.
 
-Usage:
-    uv run vllm-serve --help
-    uv run vllm-serve doctor
-    uv run vllm-serve serve --model meta-llama/Llama-3.1-8B-Instruct
-    uv run vllm-serve test
+Operational deploy/log/status/test flows run through Make targets.
 """
 
-import shutil
-import subprocess
-from typing import Optional  # noqa: UP035
+from __future__ import annotations
 
-import httpx
+import os
+import shutil
+from pathlib import Path
+
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from vllm_serve.config import Config
-
 console = Console()
+ROOT_DIR = Path(__file__).resolve().parents[2]
+ENVRC_PATH = ROOT_DIR / ".envrc"
+ENVRC_EXAMPLE_PATH = ROOT_DIR / ".envrc.example"
+TFVARS_PATH = ROOT_DIR / "infra" / "terraform.tfvars"
+TFVARS_EXAMPLE_PATH = ROOT_DIR / "infra" / "terraform.tfvars.example"
+
 app = typer.Typer(
     name="vllm-serve",
-    help="Deploy and manage vLLM inference servers.",
+    help="Serve vLLM models and bootstrap local config.",
     no_args_is_help=True,
 )
 
 
-# ── doctor ──────────────────────────────────────────────────
 @app.command()
 def doctor() -> None:
-    """Check that all prerequisites are installed and configured."""
+    """Check local prerequisites."""
     table = Table(title="Prerequisite Check")
     table.add_column("Tool", style="bold")
     table.add_column("Status")
@@ -37,191 +37,113 @@ def doctor() -> None:
 
     all_ok = True
 
-    def _check(name: str, path: str | None, hint: str) -> bool:
+    def _check(name: str, hint: str) -> None:
+        nonlocal all_ok
+        path = shutil.which(name)
         ok = path is not None
-        status = "[green]OK[/green]" if ok else "[red]MISSING[/red]"
-        table.add_row(name, status, path or hint)
-        return ok
+        all_ok = all_ok and ok
+        table.add_row(name, "[green]OK[/green]" if ok else "[red]MISSING[/red]", path or hint)
 
-    all_ok = _check("uv", shutil.which("uv"), "curl -LsSf https://astral.sh/uv/install.sh | sh")
-
-    gc = shutil.which("gcloud")
-    all_ok = _check("gcloud", gc, "https://cloud.google.com/sdk/docs/install") and all_ok
-
-    if gc:
-        from vllm_serve.gcp.auth import check_gcloud_auth
-
-        authed = check_gcloud_auth()
-        status = "[green]OK[/green]" if authed else "[red]NOT AUTHENTICATED[/red]"
-        table.add_row("gcloud auth", status, "" if authed else "Run: gcloud auth login")
-        all_ok = all_ok and authed
-
-    all_ok = _check(
-        "pulumi", shutil.which("pulumi"), "https://www.pulumi.com/docs/install/"
-    ) and all_ok
-
-    dk = shutil.which("docker")
-    all_ok = _check("docker", dk, "https://docs.docker.com/get-docker/") and all_ok
-
-    if dk:
-        dr = subprocess.run(["docker", "info"], capture_output=True)
-        running = dr.returncode == 0
-        status = "[green]OK[/green]" if running else "[yellow]NOT RUNNING[/yellow]"
-        table.add_row("docker daemon", status, "" if running else "Start Docker Desktop")
-        all_ok = all_ok and running
-
-    dc = shutil.which("direnv")
-    all_ok = _check("direnv", dc, "https://direnv.net/docs/installation.html") and all_ok
+    _check("uv", "curl -LsSf https://astral.sh/uv/install.sh | sh")
+    _check("gcloud", "https://cloud.google.com/sdk/docs/install")
+    _check("terraform", "https://developer.hashicorp.com/terraform/install")
+    _check("docker", "https://docs.docker.com/get-docker/")
+    _check("direnv", "https://direnv.net/docs/installation.html")
 
     table.add_row("", "", "")
     table.add_row(
         "[dim]Required GCP APIs[/dim]",
         "",
-        "[dim]run, artifactregistry, iam, secretmanager[/dim]",
+        "[dim]run, artifactregistry, iam, secretmanager, logging[/dim]",
     )
-
     console.print(table)
+
     if all_ok:
-        console.print("\n[green]All prerequisites met.[/green]")
-    else:
-        console.print(
-            "\n[yellow]Some prerequisites are missing. Fix them before proceeding.[/yellow]"
-        )
-        raise typer.Exit(1)
+        console.print("\n[green]All prerequisites found.[/green]")
+        return
+
+    console.print("\n[yellow]Missing prerequisites. Install them and run again.[/yellow]")
+    raise typer.Exit(1)
 
 
-# ── init ────────────────────────────────────────────────────
 @app.command()
 def init() -> None:
-    """Create envs/config.env and .envrc for direnv."""
-    from vllm_serve.templates.env_template import generate_env_files
+    """Create .envrc and terraform.tfvars from examples when missing."""
+    created: list[Path] = []
 
-    created = generate_env_files()
+    if not ENVRC_EXAMPLE_PATH.exists():
+        console.print(f"[red]Missing template:[/red] {ENVRC_EXAMPLE_PATH}")
+        raise typer.Exit(1)
+
+    if not TFVARS_EXAMPLE_PATH.exists():
+        console.print(f"[red]Missing template:[/red] {TFVARS_EXAMPLE_PATH}")
+        raise typer.Exit(1)
+
+    if not ENVRC_PATH.exists():
+        ENVRC_PATH.write_text(ENVRC_EXAMPLE_PATH.read_text())
+        created.append(ENVRC_PATH)
+
+    if not TFVARS_PATH.exists():
+        TFVARS_PATH.write_text(TFVARS_EXAMPLE_PATH.read_text())
+        created.append(TFVARS_PATH)
+
     if not created:
-        console.print("All env files already exist. Delete them to regenerate.")
+        console.print(".envrc and infra/terraform.tfvars already exist. Edit them directly.")
         return
-    for p in created:
-        console.print(f"[green]Created:[/green] {p}")
+
+    for path in created:
+        console.print(f"[green]Created:[/green] {path}")
+
     console.print("\nNext steps:")
-    console.print("  1. Edit [bold].envrc[/bold] with your GCP project ID")
-    console.print("  2. Edit [bold]envs/config.env[/bold] with your model and resources")
+    console.print("  1. Edit [bold]infra/terraform.tfvars[/bold] for infra settings")
+    console.print("  2. Optionally edit [bold].envrc[/bold] for local shell defaults")
     console.print("  3. Run: [bold]direnv allow[/bold]")
-    console.print("  4. Run: [bold]make deploy[/bold]")
+    console.print("  4. Run: [bold]make image-build[/bold]")
+    console.print("  5. Run: [bold]make image-push[/bold]")
+    console.print("  6. Run: [bold]make infra-up[/bold]")
 
 
-# ── test ────────────────────────────────────────────────────
-@app.command()
-def test(
-    prompt: str = typer.Option("Explain quantum computing in one sentence.", "--prompt"),
-) -> None:
-    """Send a test chat completion request to the deployed service.
-
-    Reads VLLM_SERVE_* env vars (set by direnv) to find the service.
-    """
-    cfg = Config()
-    if not cfg.project_id or not cfg.model_id:
-        console.print("[red]VLLM_SERVE_PROJECT_ID and VLLM_SERVE_MODEL_ID are required[/red]")
-        console.print("Run [bold]direnv allow[/bold] to load your environment.")
-        raise typer.Exit(1)
-
-    # Look up the service URL via gcloud
-    result = subprocess.run(
-        [
-            "gcloud", "run", "services", "describe", cfg.cloud_run_service_name,
-            "--region", cfg.region,
-            "--project", cfg.project_id,
-            "--format", "value(status.url)",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    url = result.stdout.strip() if result.returncode == 0 else None
-    if not url:
-        console.print("[red]Service URL not found. Is the service deployed?[/red]")
-        raise typer.Exit(1)
-
-    endpoint = f"{url}/v1/chat/completions"
-    console.print(f"Sending request to [bold]{endpoint}[/bold] ...")
-
-    payload = {
-        "model": cfg.model_id,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": 128,
-        "temperature": 0.7,
-    }
-
-    headers = {"Content-Type": "application/json"}
-
-    # If IAM-authenticated, get an identity token
-    if not cfg.allow_unauthenticated:
-        token_result = subprocess.run(
-            ["gcloud", "auth", "print-identity-token"],
-            capture_output=True,
-            text=True,
-        )
-        if token_result.returncode == 0:
-            headers["Authorization"] = f"Bearer {token_result.stdout.strip()}"
-
-    try:
-        resp = httpx.post(endpoint, json=payload, headers=headers, timeout=120)
-        resp.raise_for_status()
-        data = resp.json()
-        choice = data.get("choices", [{}])[0]
-        message = choice.get("message", {}).get("content", "")
-        console.print(f"\n[bold green]Response:[/bold green]\n{message}")
-        console.print(f"\n[dim]Usage: {data.get('usage', {})}[/dim]")
-    except httpx.HTTPStatusError as e:
-        console.print(f"[red]HTTP {e.response.status_code}:[/red] {e.response.text}")
-        raise typer.Exit(1) from None
-    except httpx.ConnectError:
-        console.print("[red]Connection failed. Is the service running and ready?[/red]")
-        raise typer.Exit(1) from None
-
-
-# ── serve (vLLM server) ───────────────────────────────────
 @app.command()
 def serve(
-    model: str = typer.Option(
-        ..., envvar="MODEL_ID", help="HuggingFace model ID or local path."
-    ),
-    host: str = typer.Option(
-        "0.0.0.0", envvar="VLLM_HOST", help="Bind address."
-    ),
-    port: int = typer.Option(
-        8080, envvar="PORT", help="Bind port (Cloud Run expects 8080)."
-    ),
+    model: str = typer.Option(..., envvar="MODEL_ID", help="HuggingFace model ID or local path."),
+    host: str = typer.Option("0.0.0.0", envvar="VLLM_HOST", help="Bind address."),
+    port: int = typer.Option(8080, envvar="PORT", help="Bind port (Cloud Run expects 8080)."),
     tensor_parallel_size: int = typer.Option(
         1, envvar="TENSOR_PARALLEL_SIZE", help="Tensor parallelism degree."
     ),
     gpu_memory_utilization: float = typer.Option(
-        0.90, envvar="GPU_MEMORY_UTILIZATION", help="Fraction of GPU memory for KV cache."
+        0.90,
+        envvar="GPU_MEMORY_UTILIZATION",
+        help="Fraction of GPU memory for KV cache.",
     ),
     dtype: str = typer.Option(
         "auto", envvar="DTYPE", help="Model dtype: auto | float16 | bfloat16."
     ),
-    max_model_len: Optional[int] = typer.Option(  # noqa: UP045
+    max_model_len: int | None = typer.Option(
         None, envvar="MAX_MODEL_LEN", help="Maximum sequence length."
     ),
-    quantization: Optional[str] = typer.Option(  # noqa: UP045
-        None, envvar="QUANTIZATION", help="Quantization method: awq | gptq | squeezellm."
+    quantization: str | None = typer.Option(
+        None,
+        envvar="QUANTIZATION",
+        help="Quantization method: awq | gptq | squeezellm.",
     ),
     trust_remote_code: bool = typer.Option(
-        False, envvar="TRUST_REMOTE_CODE", help="Trust remote code from HuggingFace."
+        False,
+        envvar="TRUST_REMOTE_CODE",
+        help="Trust remote code from HuggingFace.",
     ),
     enable_prefix_caching: bool = typer.Option(
-        True, envvar="ENABLE_PREFIX_CACHING", help="Enable automatic prefix caching."
+        True,
+        envvar="ENABLE_PREFIX_CACHING",
+        help="Enable automatic prefix caching.",
     ),
-    max_num_batched_tokens: Optional[int] = typer.Option(  # noqa: UP045
-        None, envvar="MAX_NUM_BATCHED_TOKENS", help="Max tokens per batch."
+    max_num_batched_tokens: int | None = typer.Option(
+        None,
+        envvar="MAX_NUM_BATCHED_TOKENS",
+        help="Max tokens per batch.",
     ),
 ) -> None:
-    """Start the vLLM OpenAI-compatible server.
-
-    Runs inside a container. Reads config from environment variables
-    set by the Docker image / Cloud Run service definition.
-    """
-    import os
-
+    """Start the vLLM OpenAI-compatible server."""
     import structlog
 
     structlog.configure(
@@ -233,7 +155,6 @@ def serve(
     )
     logger = structlog.get_logger()
 
-    # Propagate HF token
     if hf_token := os.environ.get("HF_TOKEN"):
         os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", hf_token)
 
@@ -245,11 +166,7 @@ def serve(
         tensor_parallel_size=tensor_parallel_size,
     )
 
-    # Late-import vLLM so the module is only needed inside the container.
-    from vllm.entrypoints.openai.cli_args import (
-        make_arg_parser,
-        validate_parsed_serve_args,
-    )
+    from vllm.entrypoints.openai.cli_args import make_arg_parser, validate_parsed_serve_args
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     parser = make_arg_parser(FlexibleArgumentParser())

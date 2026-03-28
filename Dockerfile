@@ -1,7 +1,7 @@
 # ============================================================
 # Dockerfile — GPU flavor (NVIDIA CUDA + vLLM)
 # ============================================================
-# Build: uv run vllm-serve image build --flavor gpu
+# Build: make image-build
 # ============================================================
 
 FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04 AS base

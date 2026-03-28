@@ -3,386 +3,314 @@
 Deploy [vLLM](https://github.com/vllm-project/vllm) to **Google Cloud Run with GPU** support.
 
 ```
-                        +---------------------+
-  Client  ──────────►   | Cloud Run (GPU)     |
-  (curl / SDK)          |                     |
-                        |  vLLM server :8080  |
-                        |   /health           |
-                        |   /v1/chat/completions
-                        |   /v1/completions   |
-                        |   /v1/models        |
-                        +---------------------+
-                                  │
-                   ┌──────────────┼──────────────┐
-                   ▼              ▼               ▼
-            Artifact         Secret           Cloud
-            Registry         Manager          Logging
-            (images)         (HF token)       (structured)
+                    +---------------------+
+Client -----------> | Cloud Run (GPU)     |
+(curl / SDK)        |                     |
+                    |  vLLM server :8080  |
+                    |   /health           |
+                    |   /v1/chat/completions
+                    |   /v1/completions   |
+                    |   /v1/models        |
+                    +---------------------+
+                              |
+                +-------------+-------------+
+                |             |             |
+                v             v             v
+          Artifact       Secret         Cloud
+          Registry       Manager        Logging
 ```
 
-`server.py` calls vLLM's `run_server()` directly in-process — no subprocess,
-no proxy layer. vLLM's built-in FastAPI app serves everything on port 8080.
+`vllm-serve serve` calls vLLM's OpenAI server in-process (no subprocess proxy).
 
-## How GPU Cloud Run differs from CPU
+## What this repo includes
 
-| Aspect | CPU | GPU |
-|---|---|---|
-| **Startup** | Seconds | 2-10 min (model download + CUDA init) |
-| **Cost** | ~$0.05/hr | ~$1-4/hr (L4/A100) |
-| **Performance** | Very slow inference | Production-grade throughput |
-| **Scale-to-zero** | Fast resume | Cold start penalty; consider `min_instances=1` |
-| **Node selector** | None | `nvidia-l4`, `nvidia-a100-80gb`, etc. |
-| **Resources** | Flexible | Must match GPU memory to model size |
+- A Typer CLI to check prerequisites, initialize local templates, and run the in-container server.
+- Direct Make targets for image and infrastructure workflows (`image-build`, `image-push`, `infra-*`).
+- Terraform infrastructure for Cloud Run v2, Artifact Registry, IAM, and optional secrets/GCS wiring.
+- GPU and CPU Dockerfiles.
+- Branch-aware naming so each branch deploys isolated resources.
+- Immutable image deploys (`<branch>-<git-sha>`) to force deterministic revisions.
 
-GPU Cloud Run requires:
-- `cpu_throttling = false`
-- A `node_selector` with the accelerator type
-- `nvidia.com/gpu` in resource limits
+## Prerequisites
+
+- `uv`
+- `gcloud` CLI
+- `terraform`
+- `docker`
+- `direnv` (recommended)
+
+Quick check:
+
+```bash
+uv run vllm-serve doctor
+```
 
 ## Quick Start
 
-### Prerequisites
-
 ```bash
-# Install uv (Python package manager)
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Install gcloud CLI
-# https://cloud.google.com/sdk/docs/install
-
-# Install Terraform
-# https://developer.hashicorp.com/terraform/install
-
-# Install Docker
-# https://docs.docker.com/get-docker/
-```
-
-### Bootstrap
-
-```bash
-# Clone and install
 git clone <repo-url> && cd vllm-serve
-uv sync
+uv sync --extra server
 
-# Verify prerequisites
-uv run vllm-serve doctor
-
-# Authenticate with GCP
-gcloud auth login
-gcloud auth application-default login
-
-# Initialize env files
+# Create .envrc and infra/terraform.tfvars from examples if missing
 uv run vllm-serve init
+
+# Edit infra/terraform.tfvars, then optionally load .envrc
+direnv allow
 ```
 
-### Configure
-
-Edit `.env.dev` with your GCP project and model:
+Edit `infra/terraform.tfvars`:
 
 ```bash
-# Required
-VLLM_SERVE_PROJECT_ID=my-gcp-project
-VLLM_SERVE_MODEL_ID=microsoft/Phi-3-mini-4k-instruct
+project_id       = "my-gcp-project"
+region           = "us-central1"
+service_name     = "vllm"
+model_id         = "microsoft/Phi-3-mini-4k-instruct"
+accelerator_type = "nvidia-l4"
 
-# Optional: private model
-VLLM_SERVE_HF_TOKEN_SECRET_NAME=hf-token
+# Optional private/gated model
+# hf_token_secret_name = "hf-token"
 ```
 
-Set active environment:
+Deploy:
 
 ```bash
-uv run vllm-serve env set --env dev
+make image-build
+make image-push
+make infra-up
 ```
 
-### Deploy
+`image-build` uses `IMAGE_FLAVOR` (`gpu` or `cpu`). By default, it derives from `accelerator_type` in `infra/terraform.tfvars`.
+
+If you only want a quick smoke test and do not have GPU quota yet:
 
 ```bash
-# Full deploy (build + push + terraform)
-uv run vllm-serve deploy --env dev --flavor gpu --model microsoft/Phi-3-mini-4k-instruct
+make image-build IMAGE_FLAVOR=cpu
+make image-push IMAGE_FLAVOR=cpu
+make infra-up-cpu
 ```
 
-Or step-by-step:
+Test:
 
 ```bash
-# 1. Infrastructure
-uv run vllm-serve terraform init --env dev
-uv run vllm-serve terraform plan --env dev
-uv run vllm-serve terraform apply --env dev
-
-# 2. Image
-uv run vllm-serve image build --flavor gpu
-uv run vllm-serve image push
-
-# 3. Verify
-uv run vllm-serve status --env dev
-uv run vllm-serve logs --env dev
+make infra-test
 ```
 
-### Test
+## Deployment flows
+
+### Step-by-step
 
 ```bash
-# Send a test request
-uv run vllm-serve test --env dev
-
-# Or curl directly
-SERVICE_URL=$(gcloud run services describe vllm-dev-gpu \
-  --region us-central1 --format 'value(status.url)')
-
-curl -X POST "$SERVICE_URL/v1/chat/completions" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "microsoft/Phi-3-mini-4k-instruct",
-    "messages": [{"role": "user", "content": "Hello!"}],
-    "max_tokens": 64
-  }'
+make image-build
+make image-push
+make infra-plan
+make infra-up
+make infra-outputs
 ```
 
-### Tear Down
+Destroy:
 
 ```bash
-uv run vllm-serve destroy --env dev
+make infra-destroy
 ```
 
 ## CLI Reference
 
-```
+```bash
 uv run vllm-serve --help
 
 Commands:
-  doctor                  Check prerequisites
-  init                    Create .env files from templates
-  env set --env <env>     Set active environment
-  terraform init|plan|apply|destroy --env <env>
-  image build --flavor <gpu|cpu>
-  image push
-  deploy --env <env> --flavor <gpu|cpu> [--model <id>]
-  status --env <env>
-  logs --env <env>
-  test --env <env> [--prompt "..."]
-  destroy --env <env>
+  doctor
+  init
+  serve
 ```
 
-### Example commands
+## Terraform layout
+
+Canonical Terraform files live in `infra/`:
+
+```
+infra/
+|- main.tf
+|- outputs.tf
+|- providers.tf
+|- variables.tf
+`- versions.tf
+```
+
+The Terraform stack provisions:
+
+- Required APIs (`run`, `artifactregistry`, `iam`, `secretmanager`, `logging`, `compute`, `iap`, `dns`)
+- Artifact Registry Docker repo
+- Service account + least-privilege IAM
+- Cloud Run v2 service with startup/liveness probes
+- Optional HTTPS Load Balancer + IAP front door for laptop-only access
+- Optional HF token secret injection
+- Optional GCS path env wiring + bucket
+
+## Terraform variables
+
+Set infrastructure/runtime variables in `infra/terraform.tfvars`.
+
+Important keys include `project_id`, `region`, `service_name`, `model_id`, `accelerator_type`, sizing/scaling, and optional IAP + secret settings.
+
+Use `.envrc` only for optional local shell defaults (for example `GOOGLE_CLOUD_PROJECT` and `IMAGE_FLAVOR`).
+
+## GPU notes
+
+GPU Cloud Run usually needs:
+
+- `cpu_idle = false` (no CPU throttling)
+- `node_selector.accelerator = <gpu-type>`
+- resource limit `nvidia.com/gpu`
+
+All three are configured by Terraform when `accelerator_type != none`.
+
+For `accelerator_type="nvidia-rtx-pro-6000"`, this repo auto-uses Cloud Run-compatible defaults (`CPU=20`, `MEMORY=80Gi`) and sets Cloud Run launch stage to `BETA`.
+
+Cold starts can take minutes for large models. For production, keep at least one warm instance:
 
 ```bash
-uv run vllm-serve init
-uv run vllm-serve env set --env dev
-uv run vllm-serve terraform plan --env dev
-uv run vllm-serve deploy --env dev --flavor gpu --model microsoft/Phi-3-mini-4k-instruct
-uv run vllm-serve logs --env dev
-uv run vllm-serve status --env dev
-uv run vllm-serve destroy --env dev
+MIN_INSTANCES=1
 ```
 
-## Choosing Models
+## Security defaults
 
-### Small models for dev/testing (GPU)
+- Set `ALLOW_UNAUTHENTICATED=false` and `INGRESS=internal-and-cloud-load-balancing`.
+- For laptop-only access, set `ENABLE_IAP_LAPTOP_ACCESS=true` and configure IAP vars.
+- If IAM auth is enabled, callers must send an identity token.
 
-| Model | Size | GPU Memory | Notes |
-|---|---|---|---|
-| `microsoft/Phi-3-mini-4k-instruct` | 3.8B | ~8 GB | Fast, good for testing |
-| `Qwen/Qwen2.5-3B-Instruct` | 3B | ~7 GB | Small and capable |
-| `google/gemma-2-2b-it` | 2B | ~5 GB | Tiny, fastest cold start |
+### Laptop-only hardened mode (recommended)
 
-### Production models (GPU)
+Use Cloud Run behind HTTPS Load Balancer + IAP:
 
-| Model | Size | GPU Memory | Recommended GPU |
-|---|---|---|---|
-| `meta-llama/Llama-3.1-8B-Instruct` | 8B | ~17 GB | L4 (24 GB) |
-| `meta-llama/Llama-3.1-70B-Instruct` | 70B | ~140 GB | 2x A100 80 GB |
-| `mistralai/Mistral-7B-Instruct-v0.3` | 7B | ~15 GB | L4 |
+```bash
+export INGRESS=internal-and-cloud-load-balancing
+export ALLOW_UNAUTHENTICATED=false
+export ENABLE_IAP_LAPTOP_ACCESS=true
 
-### Private / gated models
+export DOMAIN_NAME=llm.example.com
+export IAP_OAUTH_CLIENT_ID=<oauth-client-id>
+export IAP_OAUTH_CLIENT_SECRET=<oauth-client-secret>
+export IAP_USER_EMAIL=you@example.com
 
-1. Create a Hugging Face token at https://huggingface.co/settings/tokens
-2. Store it in GCP Secret Manager:
-   ```bash
-   echo -n "hf_xxx..." | gcloud secrets create hf-token --data-file=-
-   ```
-3. Set in `.env.dev`:
-   ```
-   VLLM_SERVE_HF_TOKEN_SECRET_NAME=hf-token
-   ```
-
-### Models from GCS
-
-```
-VLLM_SERVE_MODEL_ID=/models/my-model
-VLLM_SERVE_GCS_MODEL_PATH=gs://my-bucket/my-model
+# Optional extra hardening (if your laptop egress IP is stable)
+# export LAPTOP_IPV4_CIDR=203.0.113.10/32
+# Optional Cloud DNS managed zone to auto-create A record
+# export DNS_MANAGED_ZONE=example-com
 ```
 
-## Operational Knobs
+Then deploy:
 
-| Variable | Default | Description |
-|---|---|---|
-| `VLLM_SERVE_MAX_INSTANCES` | 3 | Max Cloud Run instances |
-| `VLLM_SERVE_MIN_INSTANCES` | 0 | Min instances (set >0 to avoid cold starts) |
-| `VLLM_SERVE_CONCURRENCY` | 10 | Max concurrent requests per instance |
-| `VLLM_SERVE_TIMEOUT_SECONDS` | 300 | Request timeout |
-| `VLLM_SERVE_GPU_MEMORY_UTILIZATION` | 0.90 | vLLM GPU memory fraction |
-| `VLLM_SERVE_TENSOR_PARALLEL_SIZE` | 1 | Tensor parallelism (multi-GPU) |
-| `VLLM_SERVE_ENABLE_PREFIX_CACHING` | true | KV cache reuse for shared prefixes |
-| `VLLM_SERVE_DTYPE` | auto | Model dtype (auto/float16/bfloat16) |
-| `VLLM_SERVE_QUANTIZATION` | (none) | Quantization method (awq/gptq) |
-
-### Scale-to-zero
-
-Set `VLLM_SERVE_MIN_INSTANCES=0` (default) to scale to zero when idle. This saves cost
-but introduces cold start latency (2-10 minutes for GPU). For production, consider
-`VLLM_SERVE_MIN_INSTANCES=1`.
-
-### Concurrency tuning
-
-vLLM handles batching internally. Set `VLLM_SERVE_CONCURRENCY` to 10-80 depending on
-model size and expected request patterns. Higher concurrency = fewer instances but
-more queuing.
-
-## Cost Awareness
-
-| GPU | Hourly (approx) | Monthly (24/7) | Monthly (8hr/day) |
-|---|---|---|---|
-| NVIDIA L4 | ~$1.00 | ~$730 | ~$240 |
-| NVIDIA A100 80GB | ~$3.80 | ~$2,770 | ~$920 |
-
-**Cost reduction strategies:**
-- Use `min_instances=0` for non-production (scale-to-zero)
-- Use quantization (AWQ/GPTQ) to fit models on smaller GPUs
-- Set `max_instances` conservatively
-- Use `internal` ingress if the service is only accessed from other GCP services
-- Monitor with `uv run vllm-serve logs --env <env>` to spot idle instances
-
-## Auth & Ingress
-
-### Public (unauthenticated)
-
-```
-VLLM_SERVE_ALLOW_UNAUTHENTICATED=true
-VLLM_SERVE_INGRESS=all
+```bash
+make infra-up
 ```
 
-### IAM-only (authenticated)
+After apply, use `make infra-outputs` and open `https://<DOMAIN_NAME>` in a browser.
 
-```
-VLLM_SERVE_ALLOW_UNAUTHENTICATED=false
-VLLM_SERVE_INGRESS=all
-```
-
-Callers must include an identity token:
+Example:
 
 ```bash
 TOKEN=$(gcloud auth print-identity-token)
 curl -H "Authorization: Bearer $TOKEN" "$URL/v1/chat/completions" ...
 ```
 
-### Internal only
+## Image tagging strategy
 
-```
-VLLM_SERVE_INGRESS=internal
+The deploy pipeline builds and pushes:
+
+- Immutable tag: `<branch>-<git-sha>-<flavor>`
+- Convenience tag: `<flavor>-latest`
+
+Terraform deploys using the immutable tag, so each apply points to an exact image revision.
+
+## Make targets
+
+```bash
+make help
 ```
 
-Only accessible from within the same VPC / GCP project.
+Terraform lifecycle targets call `terraform` directly from Make (not through Python wrappers).
 
-## Project Structure
+Common targets:
 
-```
-vllm-serve/
-├── src/vllm_serve/            # Python package
-│   ├── cli.py              # Typer CLI entrypoint
-│   ├── config.py           # Pydantic Settings
-│   ├── server.py           # Calls vLLM run_server() in-process
-│   ├── gcp/                # GCP helpers
-│   │   ├── auth.py         # gcloud auth
-│   │   ├── terraform.py    # Terraform orchestration
-│   │   └── cloudrun.py     # Cloud Run status/logs
-│   ├── docker/
-│   │   └── build.py        # Docker build/push
-│   └── templates/
-│       └── env_template.py # .env file generator
-├── infra/                  # Terraform
-│   ├── modules/
-│   │   ├── cloudrun_service/
-│   │   ├── artifact_registry/
-│   │   ├── iam/
-│   │   └── storage/
-│   └── envs/
-│       ├── dev/
-│       ├── staging/
-│       └── prod/
-├── tests/
-├── Dockerfile              # GPU flavor
-├── Dockerfile.cpu          # CPU flavor
-├── Makefile
-├── pyproject.toml
-└── .env.example
-```
+- `make image-build`
+- `make image-push`
+- `make infra-init`
+- `make infra-plan`
+- `make infra-plan-cpu`
+- `make infra-up`
+- `make infra-up-cpu`
+- `make infra-outputs`
+- `make infra-status`
+- `make infra-logs`
+- `make infra-test`
+- `make infra-destroy`
+
+Useful overrides:
+
+- `IMAGE_FLAVOR=gpu|cpu` for image build/push
+- `TF_VARS_FILE=infra/<name>.tfvars` to select a different Terraform var file
+
+## CI
+
+GitHub Actions runs:
+
+- Ruff + pytest
+- Terraform format/validate
+- CPU Docker image build
 
 ## Troubleshooting
 
-### GPU not available
+### GPU type unavailable in region
 
-```
-ERROR: GPU node selector not available in region
-```
+- Try `us-central1` or `us-east4`.
+- Confirm quotas and supported accelerator types.
 
-- Not all regions support GPU Cloud Run. Try `us-central1` or `us-east4`.
-- Verify GPU quota: `gcloud compute regions describe us-central1`
-- Check supported accelerators: `gcloud compute accelerator-types list --filter="zone:us-central1"`
+### GPU quota errors
 
-### OOM / model too big
+- Cloud Run GPU deploys require GPU quota in your project.
+- For initial end-to-end validation, run `make infra-up-cpu`.
+- For real GPU deploys, request quota at `g.co/cloudrun/gpu-quota`.
 
-```
-torch.cuda.OutOfMemoryError: CUDA out of memory
-```
+### RTX Pro 6000 validation errors
 
-- Reduce `GPU_MEMORY_UTILIZATION` (e.g., 0.85)
-- Use quantization: `VLLM_SERVE_QUANTIZATION=awq`
-- Set `MAX_MODEL_LEN` to a smaller value
-- Use a larger GPU: `VLLM_SERVE_GPU_TYPE=nvidia-a100-80gb`
-- Choose a smaller model
+- RTX Pro 6000 on Cloud Run requires launch stage `BETA` and specific CPU/memory sizing.
+- This repo applies those defaults automatically when `accelerator_type="nvidia-rtx-pro-6000"`.
+
+### OOM during model load
+
+- Reduce `GPU_MEMORY_UTILIZATION`.
+- Enable quantization (`QUANTIZATION=awq` or `gptq`).
+- Use a smaller model or larger GPU.
 
 ### Slow cold starts
 
-- Cold starts for GPU models take 2-10 minutes (model download + CUDA init)
-- Set `VLLM_SERVE_MIN_INSTANCES=1` to keep one instance warm
-- Use a smaller model for dev
-- Pre-cache models in a GCS bucket closer to the region
+- Expected for GPU startup/model download.
+- Set `MIN_INSTANCES=1` for lower latency.
 
-### 403 / 401 auth issues
+### 401/403
 
-- If `allow_unauthenticated=false`, include identity token in requests
-- Verify the service account has `roles/run.invoker`
-- Check ingress setting matches your access pattern
+- If `ALLOW_UNAUTHENTICATED=false`, include an identity token.
+- Verify invoker IAM and ingress settings.
 
-### Secret Manager permission denied
+## Project structure
 
 ```
-Permission denied on secret [hf-token]
-```
-
-- Terraform creates the IAM binding, but verify:
-  ```bash
-  gcloud secrets get-iam-policy hf-token
-  ```
-- Ensure the secret exists:
-  ```bash
-  gcloud secrets describe hf-token
-  ```
-
-### Container fails health checks
-
-- vLLM's `/health` returns 200 once the model is loaded and the engine is ready
-- Cloud Run startup probe uses `/health` with generous timeout (10 min)
-- If failing, check logs: `uv run vllm-serve logs --env dev`
-- Common cause: model too large for available GPU memory
-
-### Terraform errors
-
-```bash
-# Re-initialize if modules changed
-uv run vllm-serve terraform init --env dev
-
-# Check state
-cd infra/envs/dev && terraform state list
+vllm-serve/
+|- src/vllm_serve/
+|  |- cli.py
+|  `- config.py
+|- infra/
+|  |- main.tf
+|  |- outputs.tf
+|  |- providers.tf
+|  |- variables.tf
+|  `- versions.tf
+|- .envrc.example
+|- Dockerfile
+|- Dockerfile.cpu
+|- Makefile
+`- .github/workflows/ci.yml
 ```
 
 ## License

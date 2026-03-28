@@ -1,7 +1,7 @@
 # ============================================================
 # Dockerfile.cpu — CPU-only flavor (for dev/testing)
 # ============================================================
-# Build: uv run vllm-serve image build --flavor cpu
+# Build: ACCELERATOR_TYPE=none make image-build
 # ============================================================
 
 FROM python:3.11-slim AS base

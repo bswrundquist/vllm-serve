@@ -1,0 +1,43 @@
+project_id   = "my-gcp-project"
+region       = "us-central1"
+service_name = "vllm"
+model_id     = "microsoft/Phi-3-mini-4k-instruct"
+
+# Inference runtime
+accelerator_type = "nvidia-l4" # nvidia-l4 | nvidia-rtx-pro-6000 | none
+gpu_count        = 1
+cpu              = "8"
+memory           = "32Gi"
+
+# Scaling
+max_instances   = 1
+min_instances   = 0
+concurrency     = 10
+timeout_seconds = 300
+
+# Networking/auth
+ingress               = "all"
+allow_unauthenticated = true
+
+# Optional IAP front door
+enable_iap_laptop_access = false
+domain_name              = ""
+iap_oauth_client_id      = ""
+iap_oauth_client_secret  = ""
+iap_user_email           = ""
+laptop_ipv4_cidr         = ""
+dns_managed_zone         = ""
+
+# Optional model access/source
+hf_token_secret_name = ""
+gcs_model_path       = ""
+
+# Optional vLLM tuning
+tensor_parallel_size   = 1
+gpu_memory_utilization = 0.90
+max_model_len          = ""
+dtype                  = "auto"
+quantization           = ""
+trust_remote_code      = false
+enable_prefix_caching  = true
+max_num_batched_tokens = ""

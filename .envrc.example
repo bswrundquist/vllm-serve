@@ -1,0 +1,8 @@
+# Optional local shell defaults for vllm-serve.
+# Infra config lives in infra/terraform.tfvars.
+
+# Optional: keep gcloud default project in sync
+export GOOGLE_CLOUD_PROJECT=my-gcp-project
+
+# Optional: override image build flavor (gpu|cpu)
+# export IMAGE_FLAVOR=gpu

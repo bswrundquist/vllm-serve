@@ -6,8 +6,15 @@ build/
 .venv/
 .envrc
 .direnv/
-envs/*.env
-Pulumi.*.yaml
 .ruff_cache/
 .pytest_cache/
 .mypy_cache/
+.terraform/
+infra/terraform.tfvars
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
