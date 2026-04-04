@@ -18,3 +18,16 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+
+# Secrets & credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+credentials.json
+service-account*.json
+*-credentials.json
+*.secret
